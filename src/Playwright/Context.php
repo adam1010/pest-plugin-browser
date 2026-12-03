@@ -88,7 +88,7 @@ final class Context
         return $page;
     }
 
-    public function saveTraceFile(): void{
+    public function saveTraceFile(string $suffix = ''): void{
       $requestId = Client::instance()->sendWebsocketMessage($this->tracingGuid, "tracingStopChunk", ["mode"=>"archive"]);
 
       $artifactGuid = null;
@@ -118,24 +118,28 @@ final class Context
           $filename = 'FAILED_' . $filename;
       }
 
-      file_put_contents(base_path("tests/Playwright/videos/" . $filename . '.trace.zip'), $bytes);
+      file_put_contents(base_path("tests/Playwright/videos/" . $filename . $suffix . '.trace.zip'), $bytes);
     }
 
     /**
      * Closes the browser context.
+     *
+     * @param  string|null  $keepArtifactsWithSuffix  Saves the trace and videos even though the test hasn't failed (yet),
+     *                                               with this suffix so a later context's artifacts can't overwrite them.
      */
-    public function close(): void
+    public function close(string|null $keepArtifactsWithSuffix = null): void
     {
         if ($this->browser->isClosed() || $this->closed) {
             return;
         }
 
         // Only a failure's trace and video are worth the time it takes to download them
-        $failed = test()->status()->isFailure() || test()->status()->isError();
+        $keepArtifacts = test()->status()->isFailure() || test()->status()->isError() || $keepArtifactsWithSuffix !== null;
+        $suffix = $keepArtifactsWithSuffix ?? '';
 
-        if ($failed) {
-            sleep(1); // Test is over, give the video one more second of length
-            $this->saveTraceFile();
+        if ($keepArtifacts) {
+            sleep(1); // Give the video one more second of length
+            $this->saveTraceFile($suffix);
         } else {
             $this->discardTrace();
         }
@@ -154,12 +158,12 @@ final class Context
 
         $this->closed = true;
 
-        if (! $failed) {
+        if (! $keepArtifacts) {
             return;
         }
 
         foreach($this->openPages as $page) {
-            $page->saveVideoRecording();
+            $page->saveVideoRecording(suffix: $suffix);
         }
     }
 
