@@ -10,6 +10,7 @@ use Pest\Browser\Enums\Device;
 use Pest\Browser\Playwright\InitScript;
 use Pest\Browser\Playwright\Playwright;
 use Pest\Browser\Support\ComputeUrl;
+use Throwable;
 
 /**
  * @mixin Webpage|AwaitableWebpage
@@ -184,11 +185,22 @@ final class PendingAwaitablePage
         $context->addInitScript(InitScript::get());
 
         $url = ComputeUrl::from($this->url);
+        $page = $context->newPage();
 
-        return new AwaitableWebpage(
-            $context->newPage()->goto($url, $options),
-            $url,
-        );
+        try {
+            $page->goto($url, $options);
+        } catch (Throwable $e) {
+            // A timed-out goto keeps loading; its late events would otherwise reach the next newPage() on this websocket.
+            // The goto error is the one worth reporting, so a failure to close (e.g. a dead websocket) doesn't replace it.
+            try {
+                $context->close(keepArtifactsWithSuffix: '__failed_load_'.uniqid());
+            } catch (Throwable) {
+            }
+
+            throw $e;
+        }
+
+        return new AwaitableWebpage($page, $url);
     }
 
     /**

@@ -737,7 +737,7 @@ final class Page
         return $bytes;
     }
 
-    public function saveVideoRecording(string|null $filename = null): void {
+    public function saveVideoRecording(string|null $filename = null, string $suffix = ''): void {
         if ($filename === null) {
             // @phpstan-ignore-next-line
             $filename = str_replace('__pest_evaluable_', '', test()->name());
@@ -752,6 +752,6 @@ final class Page
         }
 
         $bytes = $this->getVideoRecording();
-        file_put_contents(base_path("tests/Playwright/videos/" . $filename . '.webm'), $bytes);
+        file_put_contents(base_path("tests/Playwright/videos/" . $filename . $suffix . '.webm'), $bytes);
     }
 }
