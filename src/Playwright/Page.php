@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Pest\Browser\Playwright;
 
+use Deprecated;
 use Generator;
 use InvalidArgumentException;
 use Pest\Browser\Execution;
@@ -16,12 +17,34 @@ use Pest\TestSuite;
 use PHPUnit\Framework\ExpectationFailedException;
 use RuntimeException;
 
+use function Amp\delay;
+
 /**
  * @internal
  */
 final class Page
 {
     use Concerns\InteractsWithPlaywright;
+
+    /**
+     * The error Chromium reports when the operating system refuses a socket with no buffer space (WSAENOBUFS on Windows, ENOBUFS elsewhere).
+     */
+    private const string NO_BUFFER_SPACE = 'net::ERR_NO_BUFFER_SPACE';
+
+    /**
+     * How many times a navigation refused with the error above is sent again.
+     */
+    private const int NO_BUFFER_SPACE_RETRIES = 2;
+
+    /**
+     * The wait in seconds before the first retry; each later retry waits one step longer.
+     */
+    private const float NO_BUFFER_SPACE_DELAY = 0.5;
+
+    /**
+     * The axe-core source, read on first use.
+     */
+    private static ?string $axe = null;
 
     /**
      * Whether the page has been closed.
@@ -40,7 +63,7 @@ final class Page
         private readonly Context $context,
         private readonly string $guid,
         private readonly string $frameGuid,
-        private string|null $videoRecordingGuid = null,
+        private readonly ?string $videoGuid = null,
     ) {
         //
     }
@@ -93,22 +116,30 @@ final class Page
      */
     public function goto(string $url, array $options = []): self
     {
-        for ($attempt = 1; ; $attempt++) {
+        for ($retry = 0; ; $retry++) {
             try {
-                $this->processVoidResponse($this->sendMessage('goto', [
+                $response = $this->sendMessage('goto', [
                     ...['url' => $url, 'waitUntil' => 'load'],
                     ...$options,
-                ]));
+                ]);
+
+                $this->processVoidResponse($response);
 
                 return $this;
-            } catch (ExpectationFailedException $e) {
+            } catch (ExpectationFailedException $exception) {
                 // A page that redirects itself in JS interrupts the goto before it reaches "load".
-                $interrupted = str_contains($e->getMessage(), 'interrupted by another navigation')
-                    || str_contains($e->getMessage(), 'net::ERR_ABORTED');
-
-                if (! $interrupted || $attempt === 3) {
-                    throw $e;
+                if ($retry < self::NO_BUFFER_SPACE_RETRIES && (str_contains($exception->getMessage(), 'interrupted by another navigation') || str_contains($exception->getMessage(), 'net::ERR_ABORTED'))) {
+                    continue;
                 }
+
+                // The operating system refused a socket (no buffer space), which is treated as transient,
+                // so the navigation is sent again. Any other error is thrown on its first
+                // occurrence.
+                if ($retry >= self::NO_BUFFER_SPACE_RETRIES || ! str_starts_with($exception->getMessage(), self::NO_BUFFER_SPACE.' at ')) {
+                    throw $exception;
+                }
+
+                delay(self::NO_BUFFER_SPACE_DELAY * ($retry + 1));
             }
         }
     }
@@ -125,9 +156,8 @@ final class Page
 
     /**
      * Finds an element matching the specified selector.
-     *
-     * @deprecated Use locator($selector)->elementHandle() instead for Element compatibility, or use locator($selector) for Locator-first approach
      */
+    #[Deprecated(message: 'Use locator($selector)->elementHandle() instead for Element compatibility, or use locator($selector) for Locator-first approach')]
     public function querySelector(string $selector): ?Element
     {
         return $this->locator($selector)->elementHandle();
@@ -160,10 +190,9 @@ final class Page
     /**
      * Create a locator for the specified selector.
      */
-    public function locator(string $selector, bool|null $strict = null): Locator
+    public function locator(string $selector): Locator
     {
-        $strict ??= $this->strictLocators;
-        return new Locator($this->frameGuid, $selector, $strict, $this);
+        return new Locator($this->frameGuid, $selector, $this->strictLocators, $this);
     }
 
     /**
@@ -254,19 +283,12 @@ final class Page
         $expression = match ($state) {
             'domcontentloaded' => "() => document.readyState !== 'loading'",
             'load' => "() => document.readyState === 'complete'",
-            // Like Playwright's, this passes once fetch/XHR traffic has been idle for 500ms, so call it after
-            // the request starts. Images, scripts and beacons aren't counted.
-            'networkidle' => <<<'JS'
-                () => {
-                    if (document.readyState !== 'complete') return false;
-                    const browser = window.__pestBrowser; // undefined on a page opened without the init script
-                    return browser === undefined || (browser.openRequests === 0 && performance.now() - browser.lastNetworkActivity >= 500);
-                }
-                JS,
+            // Playwright's network idle is tracked by its client library, which this plugin does not have.
+            'networkidle' => null,
             default => throw new InvalidArgumentException("Unknown load state [$state]."),
         };
 
-        return $this->waitForFunction($expression);
+        return $expression === null ? $this : $this->waitForFunction($expression);
     }
 
     /**
@@ -278,12 +300,10 @@ final class Page
     {
         $params = [
             'expression' => $content,
-            'isFunction' => true,
             'arg' => JavaScriptSerializer::serializeArgument($arg),
         ];
 
         $response = $this->sendMessage('waitForFunction', $params);
-
         $this->processVoidResponse($response);
 
         return $this;
@@ -476,9 +496,10 @@ final class Page
      */
     public function consoleLogs(): array
     {
-        $consoleLogs = $this->evaluate('window.__pestBrowser.consoleLogs || []');
+        $this->flushBrowserReports();
 
         /** @var array<int, array{message: string}> $consoleLogs */
+        $consoleLogs = BrowserLogCollector::consoleLogs($this->frameGuid);
 
         return $consoleLogs;
     }
@@ -504,15 +525,36 @@ final class Page
     }
 
     /**
+     * Loads axe-core into the page and its iframes, unless it is already there.
+     */
+    public function injectAxe(): void
+    {
+        if ($this->evaluate('typeof window.axe === "undefined"') === true) {
+            $this->evaluate(self::$axe ??= (string) file_get_contents(
+                dirname(__DIR__, 2).'/resources/js/axe.min.js'
+            ));
+        }
+
+        foreach ($this->locator('iframe')->all() as $iframe) {
+            $frame = $iframe->contentFrame();
+
+            if ($frame !== null && property_exists($frame, 'guid') && is_string($frame->guid)) {
+                new self($this->context, $frame->guid, $frame->guid)->injectAxe();
+            }
+        }
+    }
+
+    /**
      * Get the JavaScript errors from the page, if any.
      *
      * @return array<int, array{message: string}>
      */
     public function javaScriptErrors(): array
     {
-        $jsErrors = $this->evaluate('window.__pestBrowser.jsErrors || []');
+        $this->flushBrowserReports();
 
         /** @var array<int, array{message: string}> $jsErrors */
+        $jsErrors = BrowserLogCollector::javaScriptErrors($this->frameGuid);
 
         return $jsErrors;
     }
@@ -569,20 +611,6 @@ final class Page
                     );
                 }
             }
-
-            $this->createImageDiffView(
-                $snapshotName,
-                $expectedImageBlob,
-                $actualImageBlob,
-                ImageDiffView::missingImage(),
-                $openDiff,
-            );
-
-            throw new ExpectationFailedException(<<<'EOT'
-                Screenshot does not match the last one.
-                  - Expected? Update the snapshots with [--update-snapshots].
-                EOT,
-            );
         }
     }
 
@@ -609,6 +637,38 @@ final class Page
     public function isClosed(): bool
     {
         return $this->closed;
+    }
+
+    /**
+     * Saves the page's video recording; the context must be closed first so the video is finalized.
+     */
+    public function saveVideoRecording(): void
+    {
+        if ($this->videoGuid === null) {
+            return;
+        }
+
+        $contents = new Artifact($this->videoGuid)->contents();
+
+        $dir = TestSuite::getInstance()->rootPath.'/tests/Playwright/videos';
+
+        if (! is_dir($dir)) {
+            @mkdir($dir, 0755, true);
+        }
+
+        // @phpstan-ignore-next-line
+        $filename = str_replace('__pest_evaluable_', '', test()->name());
+        $filename = str_starts_with($filename, 'it_') ? mb_substr($filename, 3) : $filename;
+
+        file_put_contents($dir.'/FAILED_'.$filename.'.webm', $contents);
+    }
+
+    /**
+     * Round-trips to the page so reports it already sent are read off the socket.
+     */
+    private function flushBrowserReports(): void
+    {
+        $this->evaluate('() => undefined');
     }
 
     /**
@@ -710,48 +770,5 @@ final class Page
         if ($openDiff) {
             Shell::open($imageDiffViewPath);
         }
-    }
-
-    public function getVideoRecording(): string | null {
-        if($this->videoRecordingGuid === null){
-            return null;
-        }
-
-        // Context must be closed first so that the video is finalized
-        if($this->context->isClosed() === false){
-            $this->context->close();
-        }
-
-        $response = Client::instance()->execute($this->videoRecordingGuid, "saveAsStream");
-        $this->videoRecordingGuid = null;
-
-        $streamGuid = null;
-        foreach($response as $message){
-            if(($message['params']['type'] ?? null) == 'Stream'){
-                $streamGuid = $message['params']['guid'];
-            }
-        }
-
-        $bytes = self::downloadBinaryStream($streamGuid);
-
-        return $bytes;
-    }
-
-    public function saveVideoRecording(string|null $filename = null): void {
-        if ($filename === null) {
-            // @phpstan-ignore-next-line
-            $filename = str_replace('__pest_evaluable_', '', test()->name());
-            $filename = str_starts_with($filename, 'it_') ? substr($filename, 3) : $filename;
-            if(test()->dataName() > 0){
-                $filename . '__' . test()->dataName();
-            }
-        }
-
-        if(test()->status()->isFailure() || test()->status()->isError()){
-            $filename = 'FAILED_' . $filename;
-        }
-
-        $bytes = $this->getVideoRecording();
-        file_put_contents(base_path("tests/Playwright/videos/" . $filename . '.webm'), $bytes);
     }
 }

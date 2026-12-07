@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Pest\Browser\Api\Concerns;
 
+use Deprecated;
 use Pest\Browser\Api\Webpage;
 use PHPUnit\Framework\ExpectationFailedException;
 
@@ -12,6 +13,34 @@ use PHPUnit\Framework\ExpectationFailedException;
  */
 trait MakesElementAssertions
 {
+    /**
+     * Assert that the given element is focused.
+     */
+    public function assertFocused(string $selector): Webpage
+    {
+        $isFocused = $this->guessLocator($selector)->evaluateAll(
+            'elements => elements.some(element => element.getRootNode().activeElement === element)',
+        );
+
+        expect($isFocused)->toBeTrue("Expected element [{$selector}] to be focused on the page [{$this->initialUrl}], but it was not.");
+
+        return $this;
+    }
+
+    /**
+     * Assert that the given element is not focused.
+     */
+    public function assertNotFocused(string $selector): Webpage
+    {
+        $isNotFocused = $this->guessLocator($selector)->evaluateAll(
+            'elements => !elements.some(element => element.getRootNode().activeElement === element)',
+        );
+
+        expect($isNotFocused)->toBeTrue("Expected element [{$selector}] not to be focused on the page [{$this->initialUrl}], but it was.");
+
+        return $this;
+    }
+
     /**
      * Assert that the page title matches the given text.
      */
@@ -36,25 +65,6 @@ trait MakesElementAssertions
         expect(str_contains($pageTitle, $title))->toBeTrue($message);
 
         return $this;
-    }
-
-    /**
-     * Assert that the given text/regex is present on the page.
-     */
-    public function assertSeeRegex(string $regex): Webpage {
-      $locator = $this->page->locator('text=' . $regex);  // example:  /Hello World|Goodbye Globe/i
-
-      foreach ($locator->all() as $element) {
-        if ($element->isVisible()) {
-          expect(true)->toBeTrue();
-
-          return $this;
-        }
-      }
-
-      throw new ExpectationFailedException(
-        "Expected to see REGEX {$regex} on the page initially with the url [{$this->initialUrl}], but it was not found or not visible.",
-      );
     }
 
     /**
@@ -114,7 +124,19 @@ trait MakesElementAssertions
 
         $locator = $this->guessLocator($selector);
 
-        expect($locator->getByText($text)->isVisible())->toBeTrue("Expected to see text [{$text}] within element [{$selector}] on the page initially with the url [{$this->initialUrl}], but it was not found or not visible.");
+        $entries = $this->page->unstrict(fn () => $locator->getByText($text));
+
+        $isVisible = false;
+
+        foreach ($entries->all() as $entry) {
+            if ($entry->isVisible()) {
+                $isVisible = true;
+
+                break;
+            }
+        }
+
+        expect($isVisible)->toBeTrue("Expected to see text [{$text}] within element [{$selector}] on the page initially with the url [{$this->initialUrl}], but it was not found or not visible.");
 
         return $this;
     }
@@ -602,9 +624,8 @@ trait MakesElementAssertions
 
     /**
      * Wait for the given text to appear on the page.
-     *
-     * @deprecated Use `assertSee` instead.
      */
+    #[Deprecated(message: 'Use `assertSee` instead.')]
     public function waitForText(string|int|float $text): Webpage
     {
         $text = (string) $text;
@@ -620,12 +641,6 @@ trait MakesElementAssertions
      */
     private static function strContainsAny(string $haystack, array $needles): bool
     {
-        foreach ($needles as $needle) {
-            if (str_contains($haystack, $needle)) {
-                return true;
-            }
-        }
-
-        return false;
+        return array_any($needles, fn (string $needle): bool => str_contains($haystack, $needle));
     }
 }

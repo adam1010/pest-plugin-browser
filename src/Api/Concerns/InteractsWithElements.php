@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Pest\Browser\Api\Concerns;
 
 use Pest\Browser\Api\Webpage;
+use Pest\Browser\Playwright\Playwright;
 
 /**
  * @mixin Webpage
@@ -13,10 +14,12 @@ trait InteractsWithElements
 {
     /**
      * Click the link with the given text.
+     *
+     * @param  array<string, mixed>|null  $options
      */
-    public function click(string $text): self
+    public function click(string $text, ?array $options = null): self
     {
-        $this->guessLocator($text)->click();
+        $this->guessLocator($text)->click($options);
 
         return $this;
     }
@@ -72,9 +75,15 @@ trait InteractsWithElements
      */
     public function typeSlowly(string $field, string $value, int $delay = 100): self
     {
-        $options = ['delay' => $delay];
+        // Typing takes at least `delay` milliseconds per character, so the timeout
+        // is extended accordingly. Otherwise, the action may time out midway and
+        // get retried, appending the value to what was already typed.
+        $timeout = Playwright::timeout() + ($delay * mb_strlen($value));
 
-        $this->guessLocator($field)->type($value, $options);
+        Playwright::usingTimeout(
+            $timeout,
+            fn () => $this->guessLocator($field)->type($value, ['delay' => $delay]),
+        );
 
         return $this;
     }
@@ -187,10 +196,12 @@ trait InteractsWithElements
 
     /**
      * Press the button with the given text or name.
+     *
+     * @param  array<string, mixed>|null  $options
      */
-    public function press(string $button): self
+    public function press(string $button, ?array $options = null): self
     {
-        return $this->click($button);
+        return $this->click($button, $options);
     }
 
     /**

@@ -7,8 +7,10 @@ namespace Pest\Browser\Exceptions;
 use Pest\Browser\Playwright\Page;
 use Pest\Browser\Playwright\Playwright;
 use Pest\Browser\ServerManager;
+use Pest\Browser\Support\Trace;
 use PHPUnit\Framework\ExpectationFailedException;
 use Throwable;
+use WeakMap;
 
 /**
  * @internal
@@ -16,10 +18,23 @@ use Throwable;
 final class BrowserExpectationFailedException
 {
     /**
+     * The exceptions this class created, so a failure already reported is not reported again.
+     *
+     * @var WeakMap<ExpectationFailedException, true>|null
+     */
+    private static ?WeakMap $created = null;
+
+    /**
      * Creates a new browser expectation failed exception instance.
      */
     public static function from(Page $page, ExpectationFailedException $e): ExpectationFailedException
     {
+        self::$created ??= new WeakMap();
+
+        if (isset(self::$created[$e])) {
+            return $e;
+        }
+
         $message = $e->getMessage();
 
         if (Playwright::shouldDebugAssertions() === false && str_contains($message, 'Screenshot does not match the last one.') === false) {
@@ -28,6 +43,14 @@ final class BrowserExpectationFailedException
             if ($filename !== null) {
                 $message .= " A screenshot of the page has been saved to [Tests/Browser/Screenshots/$filename].";
             }
+        }
+
+        $trace = $page->context()->tracing()?->path();
+
+        if ($trace !== null) {
+            $trace = Trace::relative($trace);
+
+            $message .= " A trace of the test has been saved to [$trace], view it with: npx playwright show-trace $trace";
         }
 
         $consoleLogs = $page->consoleLogs();
@@ -57,10 +80,14 @@ final class BrowserExpectationFailedException
                 .$httpThrowable->getTraceAsString();
         }
 
-        return new ExpectationFailedException(
+        $exception = new ExpectationFailedException(
             $message,
             $e->getComparisonFailure(),
-            $e->getPrevious(), // @phpstan-ignore-line
+            $e,
         );
+
+        self::$created[$exception] = true;
+
+        return $exception;
     }
 }

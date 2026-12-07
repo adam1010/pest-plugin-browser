@@ -8,7 +8,10 @@ use Pest\Browser\Exceptions\BrowserExpectationFailedException;
 use Pest\Browser\Execution;
 use Pest\Browser\Playwright\Page;
 use Pest\Browser\Playwright\Playwright;
+use Pest\Browser\Playwright\Tracing;
 use Pest\Browser\ServerManager;
+use Pest\Browser\Support\Step;
+use PHPUnit\Framework\Assert;
 use PHPUnit\Framework\ExpectationFailedException;
 use Throwable;
 
@@ -28,9 +31,28 @@ final readonly class AwaitableWebpage
         private array $nonAwaitableMethods = [
             'assertScreenshotMatches',
             'assertNoAccessibilityIssues',
-            // Navigations must run once with the full timeout. Inside the 1000ms
-            // waitForExpectation retry loop a page that takes longer than a second to
-            // reach "load" times out and is re-navigated on every retry.
+            // Retrying this action would append the value to what was already typed.
+            'typeSlowly',
+            // An attempt that times out after the page received the input would be
+            // repeated: a second click closes the menu the first one opened, a second
+            // "add row" adds two. Playwright already waits for the element itself.
+            'click',
+            'rightClick',
+            'press',
+            'pressAndWaitFor',
+            'keys',
+            'drag',
+            'append',
+            // Retrying would run the whole callback again, and with it every action
+            // inside that already reached the page.
+            'withKeyDown',
+            // Same as withKeyDown: a retry runs the whole callback again, so a click
+            // inside a frame that already reached the page would fire twice.
+            'withinFrame',
+            // submit() is a click on the form's submit button.
+            'submit',
+            // Retrying can start another load or traverse another history entry. Let
+            // Playwright wait within a single navigation attempt.
             'navigate',
             'refresh',
             'back',
@@ -49,25 +71,41 @@ final readonly class AwaitableWebpage
     {
         $webpage = new Webpage($this->page, $this->initialUrl);
 
-        try {
-            if (
-                in_array($name, $this->nonAwaitableMethods, true)
-                || Playwright::timeout() <= 1000
-            ) {
+        $call = in_array($name, $this->nonAwaitableMethods, true) || Playwright::timeout() <= 1000
+            // @phpstan-ignore-next-line
+            ? fn (): mixed => $webpage->{$name}(...$arguments)
+            : fn (): mixed => Execution::instance()->waitForExpectation(
                 // @phpstan-ignore-next-line
-                $result = $webpage->{$name}(...$arguments);
-            } else {
-                $result = Execution::instance()->waitForExpectation(
-                    // @phpstan-ignore-next-line
-                    fn () => $webpage->{$name}(...$arguments),
+                fn () => $webpage->{$name}(...$arguments),
+            );
+
+        $assertionCount = Assert::getCount();
+
+        try {
+            $tracing = $this->page->context()->tracing();
+
+            if ($tracing instanceof Tracing && $tracing->path() !== null) {
+                $caller = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 1)[0];
+
+                $result = $tracing->group(
+                    Step::title($name, $arguments),
+                    $caller['file'] ?? null,
+                    $caller['line'] ?? null,
+                    $call,
                 );
+            } else {
+                $result = $call();
             }
         } catch (ExpectationFailedException $e) {
+            if (Assert::getCount() === $assertionCount) {
+                expect(true)->toBeTrue();
+            }
+
             ServerManager::instance()->http()->throwLastThrowableIfNeeded();
 
             try {
                 $browserException = BrowserExpectationFailedException::from($this->page, $e);
-            } catch (Throwable) { // @phpstan-ignore-line
+            } catch (Throwable) {
                 throw $e;
             }
 

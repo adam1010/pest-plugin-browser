@@ -7,10 +7,13 @@ namespace Pest\Browser\Playwright;
 use Amp\CancelledException;
 use Amp\TimeoutCancellation;
 use Amp\Websocket\Client\WebsocketConnection;
+use Amp\Websocket\WebsocketMessage;
 use Generator;
-use Pest\Browser\Exceptions\BrowserExpectationFailedException;
 use Pest\Browser\Exceptions\PlaywrightOutdatedException;
+use Pest\Browser\Support\JavaScriptSerializer;
 use PHPUnit\Framework\ExpectationFailedException;
+use RuntimeException;
+use Throwable;
 
 use function Amp\Websocket\Client\connect;
 
@@ -19,6 +22,11 @@ use function Amp\Websocket\Client\connect;
  */
 final class Client
 {
+    /**
+     * Longest wait for any single message from the Playwright server; only a crashed or hung server stays silent this long.
+     */
+    private const int RECEIVE_TIMEOUT_SECONDS = 120;
+
     /**
      * Client instance.
      */
@@ -30,18 +38,23 @@ final class Client
     private ?WebsocketConnection $websocketConnection = null;
 
     /**
-     * Longest wait for any single message from the Playwright server, in seconds.
-     *
-     * Every request carries its own Playwright-side timeout, so a live server always
-     * answers well within this. Only a crashed or hung server stays silent, and without
-     * this bound the read blocks until the CI job's own timeout kills it.
-     */
-    private const RECEIVE_TIMEOUT_SECONDS = 120;
-
-    /**
      * Default timeout for requests in milliseconds.
      */
     private int $timeout = 5_000;
+
+    /**
+     * The PHP call stacks of the requests made while tracing, keyed by request id.
+     *
+     * @var array<string, array<int, array{file: string, line: int, function: string}>>
+     */
+    private array $stacks = [];
+
+    /**
+     * Ids of the binding call resolutions sent for browser reports, whose responses are skipped.
+     *
+     * @var array<string, true>
+     */
+    private array $reportResolutions = [];
 
     /**
      * Returns the current client instance.
@@ -57,14 +70,24 @@ final class Client
 
     /**
      * Connects to the Playwright server.
+     *
+     * A connection the server has closed is replaced, together with the browsers
+     * launched on it, so one lost connection fails only the test that was using it.
      */
     public function connectTo(string $url): void
     {
+        if ($this->websocketConnection?->isClosed() === true) {
+            $this->websocketConnection = null;
+
+            Playwright::forget();
+        }
+
         if (! $this->websocketConnection instanceof WebsocketConnection) {
             $browser = Playwright::defaultBrowserType()->toPlaywrightName();
 
             $launchOptions = json_encode([
                 'headless' => Playwright::isHeadless(),
+                'slowMo' => Playwright::slowMo(),
                 'ignoreHTTPSErrors' => true,
                 'bypassCSP' => true,
             ]);
@@ -75,49 +98,6 @@ final class Client
         }
     }
 
-    public function getMessageOffWebsocket(Page|null $page = null, string|null $requestId = null): array|null{
-        assert($this->websocketConnection instanceof WebsocketConnection, 'WebSocket client is not connected.');
-
-        $responseJson = $this->fetch($this->websocketConnection);
-        /** @var array{id: string|null, params: array{add: string|null}, error: array{error: array{message: string|null}}} $response */
-        $response = json_decode($responseJson, true);
-
-        // A reply left unread by an earlier call that stopped reading early belongs to that call,
-        // so its error must not fail this one.
-        $isOwnReply = $requestId === null || ($response['id'] ?? null) === $requestId;
-
-        if ($isOwnReply && isset($response['error']['error']['message'])) {
-            $message = $response['error']['error']['message'];
-
-            if (str_contains($message, 'Playwright was just installed or updated')) {
-                throw new PlaywrightOutdatedException();
-            }
-
-            $ex = new ExpectationFailedException($message);
-            throw ($page === null? $ex : BrowserExpectationFailedException::from($page, $ex));
-        }
-
-        return $response;
-    }
-
-    public function sendWebsocketMessage(string $guid, string $method, array $params = [], array $meta = []): string{
-        assert($this->websocketConnection instanceof WebsocketConnection, 'WebSocket client is not connected.');
-
-        $requestId = uniqid();
-
-        $requestJson = (string) json_encode([
-            'id' => $requestId,
-            'guid' => $guid,
-            'method' => $method,
-            'params' => ['timeout' => $this->timeout, ...$params],
-            'metadata' => $meta,
-        ]);
-
-        $this->websocketConnection->sendText($requestJson);
-
-        return $requestId;
-    }
-
     /**
      * Executes a method on the Playwright instance.
      *
@@ -125,25 +105,98 @@ final class Client
      * @param  array<string, mixed>  $meta
      * @return Generator<array<string, mixed>>
      */
-    public function execute(string $guid, string $method, array $params = [], array $meta = [], Page|null $page = null): Generator
+    public function execute(string $guid, string $method, array $params = [], array $meta = []): Generator
     {
+        $requestId = uniqid();
+
+        if (Tracing::isRecording()) {
+            $this->recordStack($requestId);
+        }
+
         assert($this->websocketConnection instanceof WebsocketConnection, 'WebSocket client is not connected.');
 
-        $requestId = $this->sendWebsocketMessage($guid, $method, $params, $meta);
+        $timeout = is_numeric($params['timeout'] ?? null) ? (int) $params['timeout'] : $this->timeout;
+
+        $requestJson = (string) json_encode([
+            'id' => $requestId,
+            'guid' => $guid,
+            'method' => $method,
+            // Playwright reads the action timeout from the metadata since 1.62, and read it
+            // from the params before that. Both are validated with a schema that silently
+            // drops unknown keys, so sending it twice also covers an older install.
+            'params' => ['timeout' => $timeout, ...$params],
+            'metadata' => ['timeout' => $timeout, ...$meta],
+        ]);
+
+        $this->websocketConnection->sendText($requestJson);
 
         while (true) {
-            $response = $this->getMessageOffWebsocket($page, $requestId);
+            $responseJson = $this->fetch($this->websocketConnection);
+            $decoded = json_decode($responseJson, true);
+
+            if (is_array($decoded) && $this->handleInternalMessage($decoded)) {
+                continue;
+            }
+
+            /** @var array{id: string|null, params: array{add: string|null}, error: array{error: array{message: string|null}}, errorDetails: array{customErrorMessage: string|null}} $response */
+            $response = $decoded;
+
+            // A response addressed to another request was stranded by a generator
+            // abandoned before its final frame was read — a caller that returns on
+            // a __create__ event, such as querySelector() or evaluateHandle(), leaves
+            // its response unconsumed. Processing it here would desynchronize the
+            // stream, and an error in that stranded response would fail this command.
+            if (isset($response['id']) && $response['id'] !== $requestId) {
+                continue;
+            }
+
+            if (isset($response['error']['error']['message'])) {
+                $message = $response['error']['error']['message'];
+
+                if (str_contains($message, 'Playwright was just installed or updated')) {
+                    throw new PlaywrightOutdatedException();
+                }
+
+                // Since 1.61 a failed screenshot expectation reports only "Expect failed"
+                // here, and sends what actually differs in the error details instead.
+                if (is_string($response['errorDetails']['customErrorMessage'] ?? null)) {
+                    $message = $response['errorDetails']['customErrorMessage'];
+                }
+
+                throw new ExpectationFailedException($message);
+            }
 
             yield $response;
 
-            // Only the response carrying our request id completes the call. Treating a
-            // frame "loadstate" event that matches waitUntil as completion lets a stray
-            // load event from an unrelated frame (or a redirect the page issued itself)
-            // end the wait while goto/reload is still running server-side; its real
-            // response then lands mid-way through a later call and is thrown there.
             if (isset($response['id']) && $response['id'] === $requestId) {
                 break;
             }
+        }
+    }
+
+    /**
+     * Drops the current connection so the next test can initialize again.
+     *
+     * Playwright accepts initialize only once per socket, and marks the
+     * socket initialized before the browser launch finishes.
+     */
+    public function disconnect(): void
+    {
+        if (! $this->websocketConnection instanceof WebsocketConnection) {
+            return;
+        }
+
+        $connection = $this->websocketConnection;
+        $this->websocketConnection = null;
+
+        if ($connection->isClosed()) {
+            return;
+        }
+
+        try {
+            $connection->close();
+        } catch (Throwable) {
+            // The socket can already be gone when initialize fails.
         }
     }
 
@@ -164,26 +217,130 @@ final class Client
     }
 
     /**
+     * Returns the PHP call stacks of the requests made while tracing.
+     *
+     * @return array<string, array<int, array{file: string, line: int, function: string}>>
+     */
+    public function stacks(): array
+    {
+        return $this->stacks;
+    }
+
+    /**
+     * Forgets the PHP call stacks of the requests made while tracing.
+     */
+    public function flushStacks(): void
+    {
+        $this->stacks = [];
+    }
+
+    /**
+     * Records the PHP call stack of the given request, so the trace viewer can show the test's source.
+     */
+    private function recordStack(string $requestId): void
+    {
+        $src = dirname(__DIR__);
+        $backtrace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
+        $frames = [];
+
+        foreach ($backtrace as $index => $trace) {
+            if (! isset($trace['file'], $trace['line'])) {
+                continue;
+            }
+
+            if (str_starts_with($trace['file'], $src) || str_contains($trace['file'], DIRECTORY_SEPARATOR.'vendor'.DIRECTORY_SEPARATOR)) {
+                continue;
+            }
+
+            $frames[] = [
+                'file' => $trace['file'],
+                'line' => $trace['line'],
+                'function' => $backtrace[$index + 1]['function'] ?? '',
+            ];
+        }
+
+        if ($frames !== []) {
+            $this->stacks[$requestId] = $frames;
+        }
+    }
+
+    /**
+     * Consumes the messages the client handles itself: browser reports and their resolutions.
+     *
+     * @param  array<mixed>  $message
+     */
+    private function handleInternalMessage(array $message): bool
+    {
+        $id = $message['id'] ?? null;
+
+        if (is_string($id) && isset($this->reportResolutions[$id])) {
+            unset($this->reportResolutions[$id]);
+
+            return true;
+        }
+
+        $params = $message['params'] ?? null;
+
+        if (($message['method'] ?? null) !== '__create__'
+            || ! is_array($params)
+            || ($params['type'] ?? null) !== 'BindingCall'
+            || ! is_string($params['guid'] ?? null)
+            || ! is_array($params['initializer'] ?? null)
+            || ($params['initializer']['name'] ?? null) !== InitScript::BINDING_NAME) {
+            return false;
+        }
+
+        $initializer = $params['initializer'];
+        $frameGuid = is_array($initializer['frame'] ?? null) ? ($initializer['frame']['guid'] ?? null) : null;
+        $entry = JavaScriptSerializer::parseValue(is_array($initializer['args'] ?? null) ? ($initializer['args'][0] ?? null) : null);
+
+        if (is_string($frameGuid) && is_array($entry)) {
+            /** @var array<string, mixed> $entry */
+            BrowserLogCollector::add($frameGuid, $entry);
+        }
+
+        $requestId = uniqid();
+        $this->reportResolutions[$requestId] = true;
+
+        $this->websocketConnection?->sendText((string) json_encode([
+            'id' => $requestId,
+            'guid' => $params['guid'],
+            'method' => 'resolve',
+            'params' => ['result' => JavaScriptSerializer::serializeArgument(null)],
+            'metadata' => ['timeout' => $this->timeout],
+        ]));
+
+        return true;
+    }
+
+    /**
      * Fetches the response from the Playwright server.
      */
     private function fetch(WebsocketConnection $client): string
     {
         try {
             $message = $client->receive(new TimeoutCancellation(self::RECEIVE_TIMEOUT_SECONDS));
-
-            // receive() returns null once the connection is closed; there is no message to parse,
-            // so fail here with the reason instead of handing execute() an empty response.
-            if ($message === null) {
-                throw new \RuntimeException('The Playwright server closed the websocket connection.');
-            }
-
-            // read() returns only the next frame; a large reply (a screenshot, an evaluate result) spans several.
-            return $message->buffer(new TimeoutCancellation(self::RECEIVE_TIMEOUT_SECONDS));
         } catch (CancelledException) {
             // Later calls would each wait the full timeout again; a closed connection makes them fail at once.
             $client->close();
 
-            throw new \RuntimeException(sprintf('No message from the Playwright server for %d seconds; it has crashed or hung.', self::RECEIVE_TIMEOUT_SECONDS));
+            throw new RuntimeException(sprintf('No message from the Playwright server for %d seconds; it has crashed or hung.', self::RECEIVE_TIMEOUT_SECONDS));
         }
+
+        // Once the connection closes, receive() returns null. Cast to an empty string,
+        // that response has neither an `error` nor an `id`, so execute() would keep
+        // waiting on a connection that can never answer, at full CPU.
+        if (! $message instanceof WebsocketMessage) {
+            $closeInfo = $client->getCloseInfo();
+
+            throw new RuntimeException(sprintf(
+                'The Playwright server closed the connection unexpectedly (code %d: %s).',
+                $closeInfo->getCode(),
+                $closeInfo->getReason(),
+            ));
+        }
+
+        // read() returns only the next frame; a large reply (a screenshot, an evaluate result) spans several.
+        return $message->buffer(new TimeoutCancellation(self::RECEIVE_TIMEOUT_SECONDS));
     }
 }

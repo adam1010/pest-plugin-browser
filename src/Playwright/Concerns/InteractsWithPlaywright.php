@@ -185,25 +185,16 @@ trait InteractsWithPlaywright
     /**
      * Process response and extract binary result
      */
-    public static function downloadBinaryStream(string $streamGuid): string
+    private function processBinaryResponse(Generator $response): string
     {
-        $binary = [];
-        $newBinary = '';
-        $chunkSize = 1048576; // size used by official Node SDK
-
-        do {
-            // Events can arrive before the read's own response, so take the last message: the response
-            foreach (Client::instance()->execute($streamGuid, 'read', ['size' => $chunkSize]) as $message) {
-                //
+        /** @var array{result: array{binary: string|null}} $message */
+        foreach ($response as $message) {
+            if (isset($message['result']['binary'])) {
+                return $message['result']['binary'];
             }
+        }
 
-            $newBinary = ($message['result']['binary'] ?? '');
-            if($newBinary !== '') {
-                $binary[] = base64_decode($newBinary);
-            }
-        } while($newBinary !== '');
-
-        return implode('', $binary);
+        return '';
     }
 
     /**

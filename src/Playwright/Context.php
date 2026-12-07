@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Pest\Browser\Playwright;
 
 use Exception;
+use PHPUnit\Framework\TestStatus\TestStatus;
 
 /**
  * @internal
@@ -19,9 +20,14 @@ final class Context
     private bool $closed = false;
 
     /**
+     * The tracing instance of the browser context.
+     */
+    private ?Tracing $tracing = null;
+
+    /**
      * @var array<int, Page>
      */
-    public array $openPages = [];
+    private array $pages = [];
 
     /**
      * Creates a new context instance.
@@ -29,9 +35,21 @@ final class Context
     public function __construct(
         private readonly Browser $browser,
         private readonly string $guid,
-        private readonly string|null $tracingGuid = null,
+        private readonly ?string $tracingGuid = null,
     ) {
         //
+    }
+
+    /**
+     * Gets the tracing of the browser context.
+     */
+    public function tracing(): ?Tracing
+    {
+        if ($this->tracingGuid === null) {
+            return null;
+        }
+
+        return $this->tracing ??= new Tracing($this->tracingGuid);
     }
 
     /**
@@ -51,74 +69,24 @@ final class Context
 
         $frameGuid = '';
         $pageGuid = '';
-        $videoRecordingGuid = null;
-        $traceGuid = null;
+        $videoGuid = null;
 
-        /** @var array{method: string|null, params: array{type: string|null, guid: string, initializer: array{url: string}}, result: array{page: array{guid: string|null}}} $message */
+        /** @var array{method: string|null, params: array{type: string|null, guid: string, initializer: array{url: string, video?: array{guid: string}}}, result: array{page: array{guid: string|null}}} $message */
         foreach ($response as $message) {
             if (isset($message['method']) && $message['method'] === '__create__' && (isset($message['params']['type']) && $message['params']['type'] === 'Frame')) {
                 $frameGuid = $message['params']['guid'];
             }
 
+            if (isset($message['params']['initializer']['video']['guid'])) {
+                $videoGuid = $message['params']['initializer']['video']['guid'];
+            }
+
             if (isset($message['result']['page']['guid'])) {
                 $pageGuid = $message['result']['page']['guid'];
             }
-
-            if(($message['params']['type'] ?? null) === 'Artifact' && isset($message['params']['initializer']['absolutePath'])) {
-                $videoRecordingGuid = $message['params']['guid'];
-            }
         }
 
-        $messageCount = 0;
-        while($videoRecordingGuid === null && $messageCount++ < 3){
-            // Only events are read here, so there is no reply of ours for an error to belong to.
-            $message = Client::instance()->getMessageOffWebsocket(requestId: '');
-            if(($message['params']['type'] ?? null) === 'Artifact' && isset($message['params']['initializer']['absolutePath'])) {
-                $videoRecordingGuid = $message['params']['guid'];
-            }
-        }
-
-        // Enable Tracing  https://trace.playwright.dev/
-      Client::instance()->sendWebsocketMessage($this->tracingGuid, 'tracingStart', ['screenshots' => true,'snapshots' => true]);
-      Client::instance()->sendWebsocketMessage($this->tracingGuid, 'tracingStartChunk');
-
-        $page = new Page($this, $pageGuid, $frameGuid, $videoRecordingGuid);
-        $this->openPages[] = $page;
-
-        return $page;
-    }
-
-    public function saveTraceFile(): void{
-      $requestId = Client::instance()->sendWebsocketMessage($this->tracingGuid, "tracingStopChunk", ["mode"=>"archive"]);
-
-      $artifactGuid = null;
-      while($artifactGuid === null){
-        $message = Client::instance()->getMessageOffWebsocket(requestId: $requestId);
-
-        if($this->tracingGuid === ($message['guid'] ?? null) && ($message['params']['type'] ?? null) === 'Artifact') {
-            $artifactGuid = $message['params']['guid'];
-        }
-      }
-
-      $response = Client::instance()->execute($artifactGuid, "saveAsStream");
-
-      $streamGuid = null;
-      foreach($response as $message){
-        if(($message['params']['type'] ?? null) == 'Stream'){
-          $streamGuid = $message['params']['guid'];
-        }
-      }
-
-      $bytes = Page::downloadBinaryStream($streamGuid);
-
-      // @phpstan-ignore-next-line
-      $filename = str_replace('__pest_evaluable_', '', test()->name());
-      $filename = str_starts_with($filename, 'it_') ? substr($filename, 3) : $filename;
-      if(test()->status()->isFailure() || test()->status()->isError()){
-          $filename = 'FAILED_' . $filename;
-      }
-
-      file_put_contents(base_path("tests/Playwright/videos/" . $filename . '.trace.zip'), $bytes);
+        return $this->pages[] = new Page($this, $pageGuid, $frameGuid, $videoGuid);
     }
 
     /**
@@ -130,19 +98,18 @@ final class Context
             return;
         }
 
-        // Only a failure's trace and video are worth the time it takes to download them
-        $failed = test()->status()->isFailure() || test()->status()->isError();
+        /** @var TestStatus $status */
+        $status = test()->status(); // @phpstan-ignore-line
+        $failed = $status->isFailure() || $status->isError();
 
         if ($failed) {
-            sleep(1); // Test is over, give the video one more second of length
-            $this->saveTraceFile();
-        } else {
-            $this->discardTrace();
+            sleep(1); // Gives the video of the failure one more second.
         }
 
         try {
             // fix this...
-            $response = $this->sendMessage('close');
+            // Closing encodes the context's videos, which can outlast any action timeout; 0 waits as long as it takes.
+            $response = $this->sendMessage('close', ['timeout' => 0]);
             $this->processVoidResponse($response);
         } catch (Exception $e) {
             if (str_contains($e->getMessage(), 'has been closed')) {
@@ -154,25 +121,11 @@ final class Context
 
         $this->closed = true;
 
-        if (! $failed) {
-            return;
+        if ($failed) {
+            foreach ($this->pages as $page) {
+                $page->saveVideoRecording();
+            }
         }
-
-        foreach($this->openPages as $page) {
-            $page->saveVideoRecording();
-        }
-    }
-
-    /**
-     * Stops the trace chunk without archiving it.
-     */
-    private function discardTrace(): void
-    {
-        $requestId = Client::instance()->sendWebsocketMessage($this->tracingGuid, 'tracingStopChunk', ['mode' => 'discard']);
-
-        do {
-            $message = Client::instance()->getMessageOffWebsocket(requestId: $requestId);
-        } while (($message['id'] ?? null) !== $requestId);
     }
 
     /**
@@ -184,11 +137,46 @@ final class Context
     }
 
     /**
+     * Toggles the browser context's offline mode.
+     */
+    public function setOffline(bool $offline): self
+    {
+        $response = $this->sendMessage('setOffline', ['offline' => $offline]);
+        $this->processVoidResponse($response);
+
+        return $this;
+    }
+
+    /**
+     * Exposes a binding on pages created in this context.
+     */
+    public function exposeBinding(string $name): self
+    {
+        $response = $this->sendMessage('exposeBinding', ['name' => $name]);
+        $this->processVoidResponse($response);
+
+        return $this;
+    }
+
+    /**
      * Adds a script which will be evaluated.
      */
     public function addInitScript(string $script): self
     {
         $response = $this->sendMessage('addInitScript', ['source' => $script]);
+        $this->processVoidResponse($response);
+
+        return $this;
+    }
+
+    /**
+     * Adds cookies to the browser context.
+     *
+     * @param  array<int, array<string, mixed>>  $cookies
+     */
+    public function addCookies(array $cookies): self
+    {
+        $response = $this->sendMessage('addCookies', ['cookies' => $cookies]);
         $this->processVoidResponse($response);
 
         return $this;

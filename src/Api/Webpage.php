@@ -14,6 +14,7 @@ final readonly class Webpage
     use Concerns\HasWaitCapabilities,
         Concerns\InteractsWithElements,
         Concerns\InteractsWithFrames,
+        Concerns\InteractsWithNetwork,
         Concerns\InteractsWithScreen,
         Concerns\InteractsWithTab,
         Concerns\InteractsWithToolbar,
@@ -100,6 +101,6 @@ final readonly class Webpage
      */
     private function guessLocator(string $selector, ?string $value = null): Locator
     {
-        return (new GuessLocator($this->page))->for($selector, $value);
+        return new GuessLocator($this->page)->for($selector, $value);
     }
 }

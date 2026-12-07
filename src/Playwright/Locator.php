@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Pest\Browser\Playwright;
 
 use Generator;
+use Pest\Browser\Exceptions\BrowserExpectationFailedException;
 use Pest\Browser\Playwright\Concerns\InteractsWithPlaywright;
+use Pest\Browser\Support\JavaScriptSerializer;
 use Pest\Browser\Support\Selector;
+use PHPUnit\Framework\ExpectationFailedException;
 use RuntimeException;
 
 /**
@@ -23,7 +26,7 @@ final readonly class Locator
         private string $frameGuid,
         private string $selector,
         private bool $strictMode = true,
-        private Page|null $page = null,
+        private ?Page $page = null,
     ) {
         //
     }
@@ -402,7 +405,7 @@ final readonly class Locator
      */
     public function locator(string $selector): self
     {
-        return new self($this->frameGuid, $this->selector.' >> '.$selector);
+        return new self($this->frameGuid, $this->selector.' >> '.$selector, page: $this->page);
     }
 
     /**
@@ -450,7 +453,7 @@ final readonly class Locator
 
         $filterString = implode('', $filters);
 
-        return new self($this->frameGuid, $this->selector.$filterString);
+        return new self($this->frameGuid, $this->selector.$filterString, page: $this->page);
     }
 
     /**
@@ -459,7 +462,20 @@ final readonly class Locator
      */
     public function filterBySelector(string $selector): self
     {
-        return new self($this->frameGuid, $this->selector.':has('.$selector.')');
+        return new self($this->frameGuid, $this->selector.':has('.$selector.')', page: $this->page);
+    }
+
+    /**
+     * Evaluates a JavaScript function with all elements matching this locator.
+     */
+    public function evaluateAll(string $pageFunction, mixed $arg = null): mixed
+    {
+        $response = $this->sendMessage('evalOnSelectorAll', [
+            'expression' => $pageFunction,
+            'arg' => JavaScriptSerializer::serializeArgument($arg),
+        ]);
+
+        return $this->processResultResponse($response);
     }
 
     /**
@@ -560,7 +576,7 @@ final readonly class Locator
      */
     public function and(self $locator): self
     {
-        return new self($this->frameGuid, $this->selector.':is('.$locator->selector.')');
+        return new self($this->frameGuid, $this->selector.':is('.$locator->selector.')', page: $this->page);
     }
 
     /**
@@ -568,7 +584,7 @@ final readonly class Locator
      */
     public function or(self $locator): self
     {
-        return new self($this->frameGuid, $this->selector.', '.$locator->selector);
+        return new self($this->frameGuid, $this->selector.', '.$locator->selector, page: $this->page);
     }
 
     /**
@@ -655,7 +671,23 @@ final readonly class Locator
      */
     public function setInputFiles(string $path): void
     {
-        $params = ['localPaths' => [$path]];
+        $contents = @file_get_contents($path);
+
+        if ($contents === false) {
+            throw new RuntimeException(sprintf('Unable to read file [%s].', $path));
+        }
+
+        // The Playwright server runs out of process, so it may not have access to
+        // the file system of the client. Because of that, we send the contents of
+        // the file instead of its path.
+        $mimeType = mime_content_type($path);
+
+        $params = ['payloads' => [[
+            'name' => basename($path),
+            'mimeType' => $mimeType === false ? 'application/octet-stream' : $mimeType,
+            'buffer' => base64_encode($contents),
+        ]]];
+
         $response = $this->sendMessage('setInputFiles', $params);
 
         $this->processVoidResponse($response);
@@ -710,7 +742,13 @@ final readonly class Locator
      */
     public function frameLocator(string $selector): self
     {
-        $directLocator = new self($this->frameGuid, $selector, $this->strictMode);
+        $directLocator = new self($this->frameGuid, $selector, $this->strictMode, page: $this->page);
+
+        // Wait for the element first: `contentFrame()` does not wait, so an iframe that is
+        // still being inserted would be treated as a container and the lookup below would
+        // wait for an `iframe` inside the iframe itself, which can never match.
+        $directLocator->waitFor(['state' => 'attached']);
+
         $contentFrame = null;
 
         try {
@@ -723,7 +761,7 @@ final readonly class Locator
             return $directLocator;
         }
 
-        $containerLocator = new self($this->frameGuid, $selector, $this->strictMode);
+        $containerLocator = new self($this->frameGuid, $selector, $this->strictMode, page: $this->page);
         $frameLocator = $containerLocator->locator('iframe');
 
         $frameLocator->waitFor();
@@ -783,6 +821,11 @@ final readonly class Locator
         }
         $finalParams = array_merge($defaultParams, $params);
 
-        return Client::instance()->execute($this->frameGuid, $method, $finalParams, [], $this->page);
+        try {
+            return yield from Client::instance()->execute($this->frameGuid, $method, $finalParams);
+        } catch (ExpectationFailedException $e) {
+            // Calls made straight on a locator skip AwaitableWebpage, which otherwise saves the failure's screenshot.
+            throw $this->page instanceof Page ? BrowserExpectationFailedException::from($this->page, $e) : $e;
+        }
     }
 }

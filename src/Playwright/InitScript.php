@@ -10,51 +10,28 @@ namespace Pest\Browser\Playwright;
 final class InitScript
 {
     /**
+     * Binding used to hand collected entries to the PHP side.
+     */
+    public const string BINDING_NAME = '__pestBrowserReport';
+
+    /**
      * Get the JavaScript code for the initialization script.
      */
     public static function get(): string
     {
-        $axe = (string) file_get_contents(
-            dirname(__DIR__, 2).'/resources/js/axe.min.js'
-        );
-
-        return <<<JS
-            $axe
-
-            window.__pestBrowser = {
-                jsErrors: [],
-                consoleLogs: [],
-                openRequests: 0,
-                lastNetworkActivity: performance.now()
-            };
-
-            // Resource Timing only lists a request once it ends, so waitForLoadState('networkidle')
-            // counts open fetch/XHR requests itself.
-            const requestStarted = () => {
-                window.__pestBrowser.openRequests++;
-                window.__pestBrowser.lastNetworkActivity = performance.now();
-            };
-            const requestEnded = () => {
-                window.__pestBrowser.openRequests--;
-                window.__pestBrowser.lastNetworkActivity = performance.now();
-            };
-
-            const originalFetch = window.fetch;
-            window.fetch = function(...args) {
-                requestStarted();
-                return originalFetch.apply(this, args).finally(requestEnded);
-            };
-
-            const originalSend = XMLHttpRequest.prototype.send;
-            XMLHttpRequest.prototype.send = function(...args) {
-                requestStarted();
-                this.addEventListener('loadend', requestEnded, {once: true});
-                return originalSend.apply(this, args);
+        return <<<'JS'
+            const report = (entry) => {
+                try {
+                    window.__pestBrowserReport(entry);
+                } catch (_) {
+                    // The binding may not be installed for a frame yet.
+                }
             };
 
             const originalConsoleLog = console.log;
             console.log = function(...args) {
-                window.__pestBrowser.consoleLogs.push({
+                report({
+                    kind: 'log',
                     timestamp: new Date().getTime(),
                     message: args.map(arg => String(arg)).join(' ')
                 });
@@ -62,11 +39,22 @@ final class InitScript
             };
 
             window.addEventListener('error', (e) => {
-                window.__pestBrowser.jsErrors.push({
+                report({
+                    kind: 'error',
                     message: e.message,
                     filename: e.filename,
                     lineno: e.lineno,
                     colno: e.colno
+                });
+            });
+
+            window.addEventListener('unhandledrejection', (e) => {
+                report({
+                    kind: 'error',
+                    message: e.reason instanceof Error ? e.reason.message : String(e.reason),
+                    filename: '',
+                    lineno: 0,
+                    colno: 0
                 });
             });
 

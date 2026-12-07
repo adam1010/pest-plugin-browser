@@ -73,3 +73,47 @@ it('can click elements via exact match css selectors', function (string $selecto
     '[name$="test"]',
     'button[name="test"]',
 ]);
+
+it('clicks only once when the page takes longer than an attempt to handle the click', function (): void {
+    Route::get('/', fn (): string => '
+        <button id="slow" type="button">Slow</button>
+        <span id="clicks">0</span>
+
+        <script>
+            let clicks = 0;
+
+            document.getElementById("slow").addEventListener("click", function () {
+                clicks += 1;
+                document.getElementById("clicks").textContent = String(clicks);
+
+                if (clicks === 1) {
+                    const until = performance.now() + 1500;
+
+                    while (performance.now() < until) {}
+                }
+            });
+        </script>
+    ');
+
+    $page = visit('/');
+
+    $page->click('#slow');
+
+    expect($page->text('#clicks'))->toBe('1');
+});
+
+it('forwards options to the underlying click', function (): void {
+    Route::get('/', fn (): string => '
+        <button oncontextmenu="event.preventDefault(); document.getElementById(\'result\').textContent = \'Right Clicked\'">Menu</button>
+        <div id="result"></div>
+    ');
+
+    $page = visit('/');
+
+    // A left click would never fire the contextmenu handler, so this proves the
+    // `button` option reaches the underlying Playwright locator. The motivating
+    // use case is passing `noWaitAfter` for clicks that trigger a navigation.
+    $page->click('Menu', ['button' => 'right']);
+
+    expect($page->text('#result'))->toBe('Right Clicked');
+});
