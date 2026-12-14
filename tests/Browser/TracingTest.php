@@ -12,6 +12,7 @@ it('saves a trace with the steps and the test source', function (): void {
 
     $tracing = $page->page()->context()->tracing();
     $tracing?->start('tracing-saved');
+    $page->navigate('/'); // a request while tracing, for the network log
 
     expect(fn (): Pest\Browser\Api\Webpage => $page->assertSee('Hello Universe'))
         ->toThrow(ExpectationFailedException::class, 'A trace of the test has been saved to [tests/Browser/Traces/tracing-saved.zip]');
