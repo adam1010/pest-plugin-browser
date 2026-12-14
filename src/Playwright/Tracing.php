@@ -71,9 +71,13 @@ final class Tracing
      */
     public function start(string $title): void
     {
+        // Playwright 1.63+ names these screencast/snapshotDom, older versions screenshots/snapshots; each drops
+        // the names it doesn't know. Snapshots also turn on the network log, so a wrong name leaves trace.network empty.
         $this->processVoidResponse($this->sendMessage('tracingStart', [
             'screencast' => true,
             'snapshotDom' => true,
+            'screenshots' => true,
+            'snapshots' => true,
         ]));
 
         $this->processVoidResponse($this->sendMessage('tracingStartChunk', [
