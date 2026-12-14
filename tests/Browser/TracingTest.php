@@ -12,6 +12,7 @@ it('saves a trace with the steps and the test source', function (): void {
 
     $tracing = $page->page()->context()->tracing();
     $tracing?->start('tracing-saved');
+    $page->navigate('/'); // a request while tracing, for the network log
 
     expect(fn (): Pest\Browser\Api\Webpage => $page->assertSee('Hello Universe'))
         ->toThrow(ExpectationFailedException::class, 'A trace of the test has been saved to [tests/Browser/Traces/tracing-saved.zip]');
@@ -31,6 +32,7 @@ it('saves a trace with the steps and the test source', function (): void {
     expect($trace)->toContain("assertSee('Hello Universe')")
         ->and($trace)->toContain('"type":"frame-snapshot"')
         ->and($trace)->toContain('"type":"screencast-frame"')
+        ->and((string) $zip->getFromName('trace.network'))->toContain('"type":"resource-snapshot"')
         ->and($stacks['files'])->toBe([__FILE__])
         ->and($zip->getFromName('resources/src@'.sha1(__FILE__).'.txt'))->toBe(file_get_contents(__FILE__));
 
