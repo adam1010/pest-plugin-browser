@@ -29,7 +29,7 @@ final class Execution
     /**
      * The current context instance, or null if not set.
      */
-    private static ?Execution $instance = null;
+    private static ?self $instance = null;
 
     /**
      * Creates a new context instance.

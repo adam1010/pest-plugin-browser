@@ -32,7 +32,7 @@ final class ServerManager
     /**
      * The singleton instance of the server manager.
      */
-    private static ?ServerManager $instance = null;
+    private static ?self $instance = null;
 
     /**
      * The Playwright server process.
