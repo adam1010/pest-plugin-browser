@@ -77,6 +77,14 @@ final class Page
     }
 
     /**
+     * Get the page's guid; inside an iframe, the guid of the page that holds it.
+     */
+    public function guid(): string
+    {
+        return $this->guid;
+    }
+
+    /**
      * Get the current URL of the page.
      */
     public function url(): string
@@ -539,7 +547,7 @@ final class Page
             $frame = $iframe->contentFrame();
 
             if ($frame !== null && property_exists($frame, 'guid') && is_string($frame->guid)) {
-                new self($this->context, $frame->guid, $frame->guid)->injectAxe();
+                new self($this->context, $this->guid, $frame->guid)->injectAxe();
             }
         }
     }

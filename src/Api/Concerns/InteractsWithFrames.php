@@ -36,7 +36,7 @@ trait InteractsWithFrames
 
         $iframePage = new Page(
             $this->page->context(),
-            $contentFrameObj->guid,
+            $this->page->guid(),
             $contentFrameObj->guid,
         );
 
