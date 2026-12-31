@@ -53,7 +53,7 @@ final class BrowserExpectationFailedException
             $message .= " A trace of the test has been saved to [$trace], view it with: npx playwright show-trace $trace";
         }
 
-        $consoleLogs = self::attempt($page->consoleLogs(...)) ?? [];
+        $consoleLogs = self::collect($page, fn (Page $page): array => $page->consoleLogs());
 
         if (count($consoleLogs) > 0) {
             $message .= "\n\nThe following console logs were found:\n".implode("\n", array_map(
@@ -62,7 +62,7 @@ final class BrowserExpectationFailedException
             ));
         }
 
-        $javaScriptErrors = self::attempt($page->javaScriptErrors(...)) ?? [];
+        $javaScriptErrors = self::collect($page, fn (Page $page): array => $page->javaScriptErrors());
 
         if (count($javaScriptErrors) > 0) {
             $message .= "\n\nThe following JavaScript errors were found:\n".implode("\n", array_map(
@@ -92,6 +92,23 @@ final class BrowserExpectationFailedException
     }
 
     /**
+     * Collects entries from the page and, when it is an iframe, from everything that holds it.
+     *
+     * @param  callable(Page): array<int, array{message: string}>  $collect
+     * @return array<int, array{message: string}>
+     */
+    private static function collect(Page $page, callable $collect): array
+    {
+        $entries = [];
+
+        for ($current = $page; $current instanceof Page; $current = $current->parent()) {
+            $entries = [...$entries, ...self::attempt(fn (): array => $collect($current)) ?? []];
+        }
+
+        return $entries;
+    }
+
+    /**
      * Collects a detail for the report, or null when the browser can't give it: the page or iframe may be gone by now, and that must not replace the original error.
      *
      * @template TReturn
@@ -103,7 +120,7 @@ final class BrowserExpectationFailedException
     {
         try {
             return $collect();
-        } catch (Throwable) {
+        } catch (ExpectationFailedException) {
             return null;
         }
     }

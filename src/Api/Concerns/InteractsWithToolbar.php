@@ -17,6 +17,8 @@ trait InteractsWithToolbar
      */
     public function refresh(): self
     {
+        $this->page->ensureNotInsideFrame('refresh');
+
         $this->page->reload();
 
         return $this;
@@ -41,6 +43,8 @@ trait InteractsWithToolbar
      */
     public function forward(): self
     {
+        $this->page->ensureNotInsideFrame('forward');
+
         $this->page->forward();
 
         return $this;
@@ -51,6 +55,8 @@ trait InteractsWithToolbar
      */
     public function back(): self
     {
+        $this->page->ensureNotInsideFrame('back');
+
         $this->page->back();
 
         return $this;

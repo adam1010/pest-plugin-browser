@@ -54,3 +54,36 @@ it('reports the error and saves a screenshot when a step fails after its iframe 
         expectFailedClickToReport($frame, 'Frame was detached');
     });
 });
+
+it('reports the logs and errors of the pages that hold the iframe, once each', function (): void {
+    $scripts = fn (string $name): string => "<script>console.log('$name log'); setTimeout(() => { throw new Error('$name error'); });</script>";
+
+    Route::get('/', fn (): string => $scripts('main').'<iframe class="outer" src="/outer"></iframe>');
+    Route::get('/outer', fn (): string => $scripts('outer').'<iframe class="inner" src="/inner"></iframe>');
+    Route::get('/inner', fn (): string => $scripts('inner').'<h3>Inner</h3>');
+
+    $steps = fn (): mixed => visit('/')->withinFrame('.outer', function (AwaitableWebpage $outer): void {
+        $outer->withinFrame('.inner', function (AwaitableWebpage $inner): void {
+            $inner->assertSee('Inner')->click('#missing');
+        });
+    });
+
+    expect($steps)->toThrow(function (ExpectationFailedException $e): void {
+        foreach (['main log', 'outer log', 'inner log', 'main error', 'outer error', 'inner error', 'A screenshot of the page has been saved'] as $detail) {
+            expect(mb_substr_count($e->getMessage(), $detail))->toBe(1, "Expected [$detail] once in: {$e->getMessage()}");
+        }
+    });
+});
+
+it('reports the logs of the page when its iframe is gone', function (): void {
+    Route::get('/', fn (): string => '<script>console.log("main log")</script><iframe class="challenge" src="/challenge"></iframe>');
+    Route::get('/challenge', fn (): string => '<button onclick="parent.document.querySelector(\'iframe\').remove()">Finish</button>');
+
+    $steps = fn (): mixed => visit('/')->withinFrame('.challenge', function (AwaitableWebpage $frame): void {
+        $frame->click('Finish')->click('#missing');
+    });
+
+    expect($steps)->toThrow(function (ExpectationFailedException $e): void {
+        expect($e->getMessage())->toStartWith('Frame was detached')->toContain('- main log');
+    });
+});

@@ -38,6 +38,7 @@ trait InteractsWithFrames
             $this->page->context(),
             $this->page->guid(),
             $contentFrameObj->guid,
+            parent: $this->page,
         );
 
         $iframeWebpage = new AwaitableWebpage($iframePage, $this->url());
