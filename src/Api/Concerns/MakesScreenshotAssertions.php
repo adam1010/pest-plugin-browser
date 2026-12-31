@@ -17,6 +17,8 @@ trait MakesScreenshotAssertions
      */
     public function assertScreenshotMatches(bool $fullPage = true, ?bool $openDiff = null): self
     {
+        $this->page->ensureNotInsideFrame('assertScreenshotMatches');
+
         $this->page->addStyleTag('* {
             transition: none !important;
             animation: none !important;

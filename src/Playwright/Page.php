@@ -7,6 +7,7 @@ namespace Pest\Browser\Playwright;
 use Deprecated;
 use Generator;
 use InvalidArgumentException;
+use Pest\Browser\Exceptions\NotSupportedInsideFrameException;
 use Pest\Browser\Execution;
 use Pest\Browser\Support\ImageDiffView;
 use Pest\Browser\Support\JavaScriptSerializer;
@@ -64,6 +65,7 @@ final class Page
         private readonly string $guid,
         private readonly string $frameGuid,
         private readonly ?string $videoGuid = null,
+        private readonly ?self $parent = null,
     ) {
         //
     }
@@ -74,6 +76,32 @@ final class Page
     public function context(): Context
     {
         return $this->context;
+    }
+
+    /**
+     * Get the page's guid; inside an iframe, the guid of the page that holds it.
+     */
+    public function guid(): string
+    {
+        return $this->guid;
+    }
+
+    /**
+     * Get the page or iframe that holds this iframe, or null when this is not an iframe.
+     */
+    public function parent(): ?self
+    {
+        return $this->parent;
+    }
+
+    /**
+     * Throws when this is an iframe, for methods that only work on the whole page.
+     */
+    public function ensureNotInsideFrame(string $method): void
+    {
+        if ($this->parent instanceof self) {
+            throw new NotSupportedInsideFrameException($method);
+        }
     }
 
     /**
@@ -539,7 +567,7 @@ final class Page
             $frame = $iframe->contentFrame();
 
             if ($frame !== null && property_exists($frame, 'guid') && is_string($frame->guid)) {
-                new self($this->context, $frame->guid, $frame->guid)->injectAxe();
+                new self($this->context, $this->guid, $frame->guid, parent: $this)->injectAxe();
             }
         }
     }

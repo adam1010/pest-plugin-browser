@@ -241,7 +241,7 @@ it('keeps the server exception when a 500 page loads a successful iframe', funct
 it('forgets scoped instances when a streamed response throws', function (): void {
     // The stream callback runs after the kernel has handled the request, so its instances must go even when it fails.
     app()->scoped('scoped-probe', fn (): ArrayObject => new ArrayObject());
-    Route::get('/scoped-stream', fn (): StreamedResponse => response()->stream(function (): void {
+    Route::get('/scoped-stream', fn (): StreamedResponse => response()->stream(function (): never {
         $probe = app('scoped-probe');
         $probe[] = 'hit';
 
@@ -256,7 +256,7 @@ it('forgets scoped instances when a streamed response throws', function (): void
 it('forgets scoped instances when terminating the request throws', function (): void {
     // Terminate runs after the kernel has handled the request, so its instances must go even when it fails.
     app()->scoped('scoped-probe', fn (): ArrayObject => new ArrayObject());
-    app()->terminating(function (): void {
+    app()->terminating(function (): never {
         $probe = app('scoped-probe');
         $probe[] = 'hit';
 

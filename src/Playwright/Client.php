@@ -30,7 +30,7 @@ final class Client
     /**
      * Client instance.
      */
-    private static ?Client $instance = null;
+    private static ?self $instance = null;
 
     /**
      * WebSocket client instance.
@@ -320,11 +320,11 @@ final class Client
     {
         try {
             $message = $client->receive(new TimeoutCancellation(self::RECEIVE_TIMEOUT_SECONDS));
-        } catch (CancelledException) {
+        } catch (CancelledException $e) {
             // Later calls would each wait the full timeout again; a closed connection makes them fail at once.
             $client->close();
 
-            throw new RuntimeException(sprintf('No message from the Playwright server for %d seconds; it has crashed or hung.', self::RECEIVE_TIMEOUT_SECONDS));
+            throw new RuntimeException(sprintf('No message from the Playwright server for %d seconds; it has crashed or hung.', self::RECEIVE_TIMEOUT_SECONDS), previous: $e);
         }
 
         // Once the connection closes, receive() returns null. Cast to an empty string,
